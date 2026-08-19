@@ -194,9 +194,10 @@ export function useDesktopIntegrations({
     return () => unsubscribe?.()
   }, [])
 
-  // hermes:// deep links -> a reviewable /blueprint command in the composer,
-  // or (hermes://mcp/install) a pending MCP install awaiting explicit
-  // confirmation in McpInstallDeepLinkDialog. Never auto-installs.
+  // hermes:// deep links. Session links navigate to the stored session route;
+  // automation blueprint links build a command for the composer; mcp/install
+  // deep links queue a pending MCP install awaiting explicit confirmation in
+  // McpInstallDeepLinkDialog. Never auto-installs.
   useEffect(() => {
     const unsubscribe = window.hermesDesktop?.onDeepLink?.(payload => {
       if (!payload) {
@@ -205,6 +206,12 @@ export function useDesktopIntegrations({
 
       if (payload.kind === 'mcp' && payload.name === 'install') {
         requestMcpInstallFromDeepLink(payload.params || {})
+
+        return
+      }
+
+      if (payload.kind === 'session') {
+        navigate(sessionRoute(payload.name))
 
         return
       }
@@ -229,7 +236,7 @@ export function useDesktopIntegrations({
     void window.hermesDesktop?.signalDeepLinkReady?.()
 
     return () => unsubscribe?.()
-  }, [])
+  }, [navigate])
 
   // ⌘W via the macOS menu accelerator → close the focused tab; if nothing is
   // closeable, fall back to closing the window (so ⌘W still works as the
