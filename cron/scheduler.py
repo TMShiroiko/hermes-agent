@@ -3251,6 +3251,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 # adapter route via a plain message_thread_id.
                 route_thread_id = str(thread_id) if thread_id is not None else None
                 route_metadata = {"job_id": job["id"]}
+                # Keep interactive feedback out of cron-agent tool access.  It is
+                # delivery metadata consumed only by the live Discord adapter, which
+                # can split trusted, configured digest sections into article cards.
+                from cron.reaction_feedback import reaction_feedback_metadata
+                feedback_metadata = reaction_feedback_metadata(job, platform_name=platform_name)
+                if feedback_metadata:
+                    route_metadata["reaction_feedback"] = feedback_metadata
                 if route_thread_id:
                     route_metadata["thread_id"] = route_thread_id
                 media_metadata = {"thread_id": thread_id} if thread_id else None
@@ -3421,6 +3428,30 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                 )
                                 logger.warning("Job '%s': %s", job["id"], msg)
                                 delivery_errors.append(msg)
+
+                            # The live adapter delivers article-card reactions
+                            # asynchronously to the sent message; if some seeds
+                            # failed the message still delivered, but the digest
+                            # arrived without its full set of 評価 buttons.  Record
+                            # a visible delivery warning instead of a silent ok.
+                            if (
+                                send_success
+                                and send_raw_response
+                                and isinstance(send_raw_response, dict)
+                                and send_raw_response.get("reaction_failures")
+                            ):
+                                _rf = send_raw_response["reaction_failures"]
+                                _rf_summary = "; ".join(
+                                    f"{r.get('article_id', '?')} {r.get('emoji', '?')}"
+                                    for r in _rf
+                                    if isinstance(r, dict)
+                                )
+                                _rf_msg = (
+                                    f"delivered to {platform_name}:{chat_id} but "
+                                    f"{len(_rf)} reaction seed(s) failed: {_rf_summary}"
+                                )
+                                logger.warning("Job '%s': %s", job["id"], _rf_msg)
+                                delivery_errors.append(_rf_msg)
 
                 # Send extracted media files as native attachments via the live
                 # adapter, using the same DM-topic-aware routing as the text send

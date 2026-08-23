@@ -149,6 +149,13 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 
+from cron.reaction_feedback import (
+    REACTION_SCORES,
+    record_discord_reaction,
+    split_feedback_cards,
+)
+from hermes_constants import get_hermes_home
+
 from gateway.platforms.helpers import (
     MessageDeduplicator,
     ThreadParticipationTracker,
@@ -1406,6 +1413,11 @@ class DiscordAdapter(BasePlatformAdapter):
             @self._client.event
             async def on_message(message: DiscordMessage):
                 await adapter_self._dispatch_discord_message(message)
+
+            @self._client.event
+            async def on_raw_reaction_add(payload: Any):
+                """Store reactions on bot-authored digest feedback cards only."""
+                await adapter_self._handle_raw_feedback_reaction(payload)
 
             @self._client.event
             async def on_message_edit(before: DiscordMessage, after: DiscordMessage):
@@ -3325,16 +3337,124 @@ class DiscordAdapter(BasePlatformAdapter):
             "deleted": deleted,
         }
 
-    async def _add_reaction(self, message: Any, emoji: str) -> bool:
-        """Add an emoji reaction to a Discord message."""
-        if not message or not hasattr(message, "add_reaction"):
+    def _feedback_state_path(self, article_id: str) -> Optional[_Path]:
+        """Return the preference-state file for a supported digest article ID."""
+        prefix = article_id.split("-", 1)[0].upper()
+        domains = {
+            "AI": "ai",
+            "NFL": "nfl",
+            "POL": "politics",
+            "LOC": "local",
+            "FOOD": "food",
+        }
+        domain = domains.get(prefix)
+        if not domain:
+            return None
+        return get_hermes_home() / "state" / f"digest-interest-{domain}.json"
+
+    def _record_feedback_reaction(self, message: Any, *, user_id: str, emoji: str) -> bool:
+        """Persist one allowed user's reaction to a bot-authored feedback card."""
+        if not self._client or not getattr(self._client, "user", None):
+            return False
+        author = getattr(message, "author", None)
+        if str(getattr(author, "id", "")) != str(getattr(self._client.user, "id", "")):
+            return False
+        content = str(getattr(message, "content", "") or "")
+        match = re.search(r"\[(AI|NFL|POL|LOC|FOOD)-\d{8}-\d{2}\]", content)
+        if match is None:
+            return False
+        article_id = match.group(0)[1:-1]
+        state_path = self._feedback_state_path(article_id)
+        if state_path is None:
+            return False
+        return record_discord_reaction(
+            state_path=state_path,
+            article_id=article_id,
+            message_id=str(getattr(message, "id", "")),
+            user_id=str(user_id),
+            emoji=emoji,
+            message_content=content,
+        )
+
+    async def _handle_raw_feedback_reaction(self, payload: Any) -> None:
+        """Validate and persist a user reaction added to a Hermes feedback card."""
+        if not self._client or not getattr(self._client, "user", None):
+            return
+        user_id = str(getattr(payload, "user_id", ""))
+        if not user_id or user_id == str(getattr(self._client.user, "id", "")):
+            return
+        emoji = str(getattr(payload, "emoji", ""))
+        if emoji not in {"⭐", "👍", "👎", "🚫"}:
+            return
+        try:
+            channel_id = int(getattr(payload, "channel_id"))
+            message_id = int(getattr(payload, "message_id"))
+            channel = self._client.get_channel(channel_id)
+            if channel is None:
+                channel = await self._client.fetch_channel(channel_id)
+            if channel is None or not hasattr(channel, "fetch_message"):
+                return
+            message = await channel.fetch_message(message_id)
+            guild = getattr(message, "guild", None)
+            member = getattr(payload, "member", None)
+            is_dm = guild is None
+            if not self._is_allowed_user(user_id, member, guild=guild, is_dm=is_dm):
+                return
+            if self._record_feedback_reaction(message, user_id=user_id, emoji=emoji):
+                logger.info("[%s] Recorded Discord feedback reaction for message %s", self.name, message_id)
+        except Exception as exc:
+            logger.debug("[%s] Could not record Discord feedback reaction: %s", self.name, exc)
+
+    async def add_reaction(self, chat_id: str, emoji: str, message_id: Optional[str] = None) -> bool:
+        """Add an emoji to a sent Discord message for scheduler-owned feedback cards."""
+        if not self._client or not message_id:
             return False
         try:
-            await message.add_reaction(emoji)
-            return True
-        except Exception as e:
-            logger.debug("[%s] add_reaction failed (%s): %s", self.name, emoji, e)
+            channel = self._client.get_channel(int(chat_id))
+            if channel is None:
+                channel = await self._client.fetch_channel(int(chat_id))
+            if channel is None or not hasattr(channel, "fetch_message"):
+                return False
+            message = await channel.fetch_message(int(message_id))
+            return await self._add_reaction(message, emoji)
+        except Exception as exc:
+            logger.debug("[%s] Could not add reaction to message %s: %s", self.name, message_id, exc)
             return False
+
+    async def _add_reaction(self, message: Any, emoji: str) -> bool:
+        """Add an emoji reaction to a Discord message.
+
+        Returns ``False`` when the reaction could not be added.  A transient
+        Discord rate limit (HTTP 429) is retried once after its
+        ``retry_after`` (bounded) so a burst of card-seed reactions is not
+        silently dropped; every other failure is logged at WARNING so a
+        missing 評価 button stays visible instead of vanishing into a
+        ``False`` that callers used to discard.
+        """
+        if not message or not hasattr(message, "add_reaction"):
+            return False
+        for attempt in (1, 2):
+            try:
+                await message.add_reaction(emoji)
+                return True
+            except Exception as e:  # noqa: BLE001 - discord SDK raises broadly
+                retry_after = getattr(e, "retry_after", None)
+                rate_limited = getattr(e, "status", None) == 429 or (
+                    retry_after is not None and attempt == 1
+                )
+                if rate_limited and attempt == 1:
+                    delay = min(max(float(retry_after or 0.5), 0.1), 3.0)
+                    logger.warning(
+                        "[%s] add_reaction %s rate-limited; retrying in %.2fs",
+                        self.name, emoji, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.warning(
+                    "[%s] add_reaction failed (%s): %s", self.name, emoji, e
+                )
+                return False
+        return False
 
     async def _remove_reaction(self, message: Any, emoji: str) -> bool:
         """Remove the bot's own emoji reaction from a Discord message."""
@@ -3509,17 +3629,46 @@ class DiscordAdapter(BasePlatformAdapter):
                 )
                 return result
 
-            # Format and split message if needed
-            formatted = self.format_message(content)
-            chunks = self._cap_split_chunks(
-                self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-            )
+            # Format and split message if needed.  Information-digest cron jobs
+            # may request article cards: send their summary once, then each
+            # marked article separately so a reaction maps to exactly one item.
+            feedback_config = (metadata or {}).get("reaction_feedback")
+            outbound_chunks: List[tuple[str, Optional[str]]] = []
+            if isinstance(feedback_config, dict):
+                prefixes = feedback_config.get("prefixes") or []
+                summary, cards = split_feedback_cards(content, allowed_prefixes=prefixes)
+                if cards:
+                    if summary:
+                        formatted_summary = self.format_message(summary)
+                        outbound_chunks.extend(
+                            (chunk, None)
+                            for chunk in self._cap_split_chunks(
+                                self.truncate_message(formatted_summary, self.MAX_MESSAGE_LENGTH)
+                            )
+                        )
+                    rating_hint = "評価: ⭐ もっと欲しい / 👍 よい / 👎 今後は減らす / 🚫 強く減らす"
+                    for card in cards:
+                        formatted_card = self.format_message(f"{card.content}\n\n{rating_hint}")
+                        card_chunks = self.truncate_message(formatted_card, self.MAX_MESSAGE_LENGTH)
+                        outbound_chunks.extend(
+                            (chunk, card.article_id if index == 0 else None)
+                            for index, chunk in enumerate(card_chunks)
+                        )
+            if not outbound_chunks:
+                formatted = self.format_message(content)
+                outbound_chunks = [
+                    (chunk, None)
+                    for chunk in self._cap_split_chunks(
+                        self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+                    )
+                ]
 
             message_ids = []
+            reaction_failures: List[dict] = []
             # Build the reference from ids — no fetch_message round trip.
             reference = self._reply_reference_for_send(reply_to, channel)
 
-            for i, chunk in enumerate(chunks):
+            for i, (chunk, feedback_article_id) in enumerate(outbound_chunks):
                 if self._reply_to_mode == "all":
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
@@ -3554,6 +3703,12 @@ class DiscordAdapter(BasePlatformAdapter):
                     else:
                         raise
                 message_ids.append(str(msg.id))
+                if feedback_article_id:
+                    for emoji in REACTION_SCORES:
+                        if not await self._add_reaction(msg, emoji):
+                            reaction_failures.append(
+                                {"article_id": feedback_article_id, "emoji": emoji}
+                            )
 
             # Track the last message we sent in this channel for history
             # backfill — avoids a full channel.history() scan on hot paths.
@@ -3564,10 +3719,21 @@ class DiscordAdapter(BasePlatformAdapter):
                 elif not _looks_like_nonconversational_history_message(content):
                     self._last_self_message_id[_target_id] = message_ids[-1]
 
+            raw_response: Dict[str, Any] = {"message_ids": message_ids}
+            if reaction_failures:
+                # The message(s) delivered, but the reaction seed(s) did not —
+                # surface it so a silent ``ok`` can't hide a digest whose 評価
+                # buttons never appeared.
+                raw_response["reaction_failures"] = reaction_failures
+                logger.warning(
+                    "[%s] Digest card reactions incomplete — %d reaction add(s) "
+                    "failed: %s",
+                    self.name, len(reaction_failures), reaction_failures,
+                )
             result = SendResult(
                 success=True,
                 message_id=message_ids[0] if message_ids else None,
-                raw_response={"message_ids": message_ids}
+                raw_response=raw_response,
             )
             await asyncio.to_thread(
                 self._record_discord_response,
