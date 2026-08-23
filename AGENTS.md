@@ -616,6 +616,21 @@ reinforced after the Mini Shai-Hulud worm campaign (May 2026).
 
 Reference: #2810 (bounds pass), #9801 (SHA pinning + audit CI).
 
+### Node/npm install safety
+
+* Treat npm package installation as a supply-chain boundary. Inspect the exact
+  version, publish time, maintainers, lifecycle scripts, dependencies, and
+  `dist.integrity` before adding a package.
+* Never use an unpinned `@latest`, versionless package, or `npx -y <package>`
+  in an agent-controlled execution path. Use the lockfile or an exact version;
+  `npx --no-install` may only resolve a package already installed locally.
+* Prefer `npm ci` for a lockfile-backed checkout. Use `--ignore-scripts` for
+  untrusted installs; packages that genuinely need native/lifecycle setup must
+  be explicitly allowlisted and run as a separate, reviewed step.
+* Keep `min-release-age` enabled, retain `package-lock` and `audit`, and use
+  `--save-exact` when adding a dependency. A failed safety check is a reason
+  to stop and report, not to silently fall back to the newest release.
+
 ---
 
 ## Adding Configuration

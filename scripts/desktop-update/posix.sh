@@ -521,17 +521,37 @@ export PYTHONUNBUFFERED=1
 # parked in git stash). Probe --help first: older installed backends don't
 # know the flag and argparse would abort with exit 2, which collides with the
 # "close all Hermes windows" sentinel.
+
+# ── 誤操作ガード（この環境用）: 公式 hermes update ではなく安全パイプライン ──
+# この checkout はローカル独自変更（33ファイル）と cron の安全更新
+# (hermes-daily-update.py) を持つ。公式 `hermes update` は venv を [all] で
+# 再構築し messaging (discord.py 等) を落とし、ローカル変更 stash 復元でも
+# 衝突するため、デスクトップ更新ボタンは cron と同一の安全パイプラインへ
+# 差し替える（ビルド・DB 検証・venv messaging 復旧まで同パイプライン内で完結）。
 KEEP_STASH=""
-if "$HERMES_BIN" update --help 2>/dev/null | grep -q -- '--keep-stash'; then
-  KEEP_STASH="--keep-stash"
+SAFE_UPDATE="$HERMES_HOME/profiles/automation/scripts/hermes-daily-update.py"
+if [ -x "$SAFE_UPDATE" ]; then
+  # Electron 起動は PATH が縮みがち。安全パイプラインは uv/npm/node/python を
+  # 解決するため、既知のツールパスを先頭に足してから実行する（cron環境と同等化）。
+  export PATH="$INSTALL_ROOT/venv/bin:$INSTALL_ROOT/node_modules/.bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+  log "running: python3 $SAFE_UPDATE (safe pipeline; official hermes update is bypassed on this install)"
+  publish_stage "Updating code and dependencies"
+  OUT="$(python3 "$SAFE_UPDATE" 2>&1)"; CODE=$?
+  printf '%s\n' "$OUT" >> "$LOG" 2>/dev/null
+  log "safe pipeline exit code: $CODE"
 else
-  log "installed hermes predates --keep-stash; running without it"
+  # 安全パイプライン不在時は従来の公式更新へフォールバック（--keep-stash 判定付き）
+  if "$HERMES_BIN" update --help 2>/dev/null | grep -q -- '--keep-stash'; then
+    KEEP_STASH="--keep-stash"
+  else
+    log "installed hermes predates --keep-stash; running without it"
+  fi
+  log "running: hermes update --yes --gateway $KEEP_STASH --branch $BRANCH"
+  publish_stage "Updating code and dependencies"
+  OUT="$("$HERMES_BIN" update --yes --gateway $KEEP_STASH --branch "$BRANCH" 2>&1)"; CODE=$?
+  printf '%s\n' "$OUT" >> "$LOG" 2>/dev/null
+  log "hermes update exit code: $CODE"
 fi
-log "running: hermes update --yes --gateway $KEEP_STASH --branch $BRANCH"
-publish_stage "Updating code and dependencies"
-OUT="$("$HERMES_BIN" update --yes --gateway $KEEP_STASH --branch "$BRANCH" 2>&1)"; CODE=$?
-printf '%s\n' "$OUT" >> "$LOG" 2>/dev/null
-log "hermes update exit code: $CODE"
 
 if [ "$CODE" -ne 0 ] && [ "$CODE" -ne 2 ]; then
   # Retry once: update-boundary class (fresh code on disk, stale in memory).
